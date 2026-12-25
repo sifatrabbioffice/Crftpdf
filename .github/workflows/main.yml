@@ -1,221 +1,206 @@
-name: Build PDFCraft Unsigned IPA
-
+name: CADCraft iOS IPA
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
+    inputs:
+      repo:
+        description: Source repository
+        default: https://github.com/storytold/cadcraft
+      ref:
+        description: Branch or tag
+        default: main
 
 jobs:
-  build:
-    runs-on: macos-latest
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 120
     steps:
-      - name: Create project files
+      - name: Download source
+        run: git clone --depth 1 --branch "${{ inputs.ref }}" "${{ inputs.repo }}" src
+
+      - name: Rust toolchain
         run: |
-          mkdir -p Sources
+          rustup toolchain install stable --profile minimal --target aarch64-apple-ios
+          rustup default stable
 
-          cat << 'EOF' > project.yml
-          name: PDFCraft
-          options:
-            bundleIdPrefix: com.opensource
-          targets:
-            PDFCraft:
-              type: application
-              platform: iOS
-              deploymentTarget: "16.0"
-              sources: [Sources]
-              settings:
-                base:
-                  PRODUCT_BUNDLE_IDENTIFIER: com.opensource.pdfcraft
-                  INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
-                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
-                  INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
-                  INFOPLIST_KEY_UISupportsDocumentBrowser: YES
-                  CODE_SIGNING_ALLOWED: "NO"
-                  CODE_SIGN_IDENTITY: ""
-          EOF
-
-          cat << 'EOF' > Sources/PDFCraftApp.swift
-          import SwiftUI
-
-          @main
-          struct PDFCraftApp: App {
-              var body: some Scene {
-                  WindowGroup {
-                      ContentView()
-                  }
-              }
-          }
-          EOF
-
-          cat << 'EOF' > Sources/PDFKitView.swift
-          import SwiftUI
-          import PDFKit
-
-          struct PDFKitView: UIViewRepresentable {
-              let document: PDFDocument?
-
-              func makeUIView(context: Context) -> PDFView {
-                  let pdfView = PDFView()
-                  pdfView.autoScales = true
-                  pdfView.displayMode = .singlePageContinuous
-                  pdfView.displayDirection = .vertical
-                  return pdfView
-              }
-
-              func updateUIView(_ uiView: PDFView, context: Context) {
-                  if uiView.document != document {
-                      uiView.document = document
-                  }
-              }
-          }
-          EOF
-
-          cat << 'EOF' > Sources/PDFViewModel.swift
-          import SwiftUI
-          import PDFKit
-
-          @MainActor
-          class PDFViewModel: ObservableObject {
-              @Published var document: PDFDocument?
-              @Published var status: String = "Load a PDF to start"
-
-              func loadPDF(from url: URL) {
-                  guard url.startAccessingSecurityScopedResource() else { return }
-                  defer { url.stopAccessingSecurityScopedResource() }
-
-                  if let doc = PDFDocument(url: url) {
-                      self.document = doc
-                      self.status = "Loaded \(doc.pageCount) pages"
-                  } else {
-                      self.status = "Failed to load PDF"
-                  }
-              }
-
-              func mergePDFs(urls: [URL]) {
-                  let merged = PDFDocument()
-                  var index = 0
-
-                  for url in urls {
-                      guard url.startAccessingSecurityScopedResource() else { continue }
-                      defer { url.stopAccessingSecurityScopedResource() }
-                      if let doc = PDFDocument(url: url) {
-                          for i in 0..<doc.pageCount {
-                              if let page = doc.page(at: i) {
-                                  merged.insert(page, at: index)
-                                  index += 1
-                              }
-                          }
-                      }
-                  }
-                  self.document = merged
-                  self.status = "Merged \(index) pages"
-              }
-
-              func rotateCurrentPage(index: Int, by degrees: Int = 90) {
-                  guard let doc = document, let page = doc.page(at: index) else { return }
-                  page.rotation = (page.rotation + degrees) % 360
-                  self.objectWillChange.send()
-                  self.status = "Rotated page \(index + 1)"
-              }
-
-              func exportPDF() -> URL? {
-                  guard let doc = document else { return nil }
-                  let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("PDFCraft_Output.pdf")
-                  return doc.write(to: tempURL) ? tempURL : nil
-              }
-          }
-          EOF
-
-          cat << 'EOF' > Sources/ContentView.swift
-          import SwiftUI
-          import UniformTypeIdentifiers
-
-          struct ContentView: View {
-              @StateObject private var vm = PDFViewModel()
-              @State private var showImporter = false
-              @State private var isMerging = false
-              @State private var shareURL: URL?
-
-              var body: some View {
-                  NavigationStack {
-                      VStack(spacing: 0) {
-                          if vm.document != nil {
-                              PDFKitView(document: vm.document)
-                          } else {
-                              Text(vm.status)
-                                  .foregroundStyle(.secondary)
-                                  .frame(maxWidth: .infinity, maxHeight: .infinity)
-                          }
-
-                          HStack(spacing: 20) {
-                              Button("Open") {
-                                  isMerging = false
-                                  showImporter = true
-                              }
-                              Button("Merge") {
-                                  isMerging = true
-                                  showImporter = true
-                              }
-                              Button("Rotate P1") {
-                                  vm.rotateCurrentPage(index: 0)
-                              }
-                              .disabled(vm.document == nil)
-
-                              if let url = shareURL ?? vm.exportPDF(), vm.document != nil {
-                                  ShareLink(item: url) {
-                                      Image(systemName: "square.and.arrow.up")
-                                  }
-                              }
-                          }
-                          .padding()
-                          .background(.ultraThinMaterial)
-                      }
-                      .navigationTitle("PDFCraft")
-                      .navigationBarTitleDisplayMode(.inline)
-                      .fileImporter(
-                          isPresented: $showImporter,
-                          allowedContentTypes: [.pdf],
-                          allowsMultipleSelection: isMerging
-                      ) { result in
-                          guard let urls = try? result.get(), !urls.isEmpty else { return }
-                          if isMerging {
-                              vm.mergePDFs(urls: urls)
-                          } else {
-                              vm.loadPDF(from: urls[0])
-                          }
-                          shareURL = vm.exportPDF()
-                      }
-                  }
-              }
-          }
-          EOF
-
-      - name: Install XcodeGen
-        run: brew install xcodegen
-
-      - name: Generate Xcode Project
-        run: xcodegen generate
-
-      - name: Build App (Unsigned)
+      - name: Add iPhone UI (engine unchanged)
         run: |
-          xcodebuild build \
-            -project PDFCraft.xcodeproj \
-            -scheme PDFCraft \
-            -configuration Release \
-            -sdk iphoneos \
-            -derivedDataPath build \
-            CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGN_IDENTITY=""
+          mkdir -p src/apps/cadcraft-ios/src
+          cat > src/apps/cadcraft-ios/Cargo.toml <<'TOML'
+          [package]
+          name = "cadcraft-ios"
+          version.workspace = true
+          edition.workspace = true
+          license.workspace = true
+          publish = false
+
+          [dependencies]
+          cadcraft-engine = { workspace = true }
+          cadcraft-ui-egui = { workspace = true }
+          eframe = { workspace = true, features = ["wgpu", "persistence"] }
+          egui = { workspace = true }
+          serde_json = { workspace = true }
+          TOML
+          cat > src/apps/cadcraft-ios/src/main.rs <<'RUST'
+          use cadcraft_engine::Session;
+          use cadcraft_ui_egui::{CadApp, Services, framework};
+          use serde_json::json;
+          use std::path::PathBuf;
+          use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+          fn docs() -> PathBuf {
+              PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Documents")
+          }
+
+          struct Shell { cad: CadApp, browse: Arc<AtomicBool>, line: String }
+
+          impl Shell {
+              fn type_line(&mut self, text: &str) {
+                  let _ = self.cad.run("cmdline.input", json!({ "text": text }));
+              }
+              fn bar(&mut self, ui: &mut egui::Ui) {
+                  egui::ScrollArea::horizontal().show(ui, |ui| {
+                      ui.horizontal(|ui| {
+                          let r = ui.add(egui::TextEdit::singleline(&mut self.line).hint_text("Command / value").desired_width(150.0));
+                          let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                          if ui.button("⏎").clicked() || enter {
+                              let t = std::mem::take(&mut self.line);
+                              self.type_line(&t);
+                          }
+                          if ui.button("Esc").clicked() {
+                              let _ = self.cad.run("cmdline.key", json!({ "key": "escape" }));
+                          }
+                          for (label, id) in [("Open", "ui.open"), ("Save", "ui.saveas")] {
+                              if ui.button(label).clicked() {
+                                  let _ = self.cad.run(id, json!({}));
+                              }
+                          }
+                          for (label, cmd) in [("PDF", "PLOT"), ("Undo", "U"), ("Redo", "REDO"), ("Pan", "PAN"),
+                              ("Line", "LINE"), ("Polyline", "PLINE"), ("Circle", "CIRCLE"), ("Rect", "RECTANG"),
+                              ("Move", "MOVE"), ("Copy", "COPY"), ("Trim", "TRIM"), ("Erase", "ERASE"),
+                              ("Dim", "DIMLINEAR"), ("Text", "MTEXT"), ("Layers", "LAYER")] {
+                              if ui.button(label).clicked() {
+                                  self.type_line(cmd);
+                              }
+                          }
+                          if ui.button("Fit").clicked() {
+                              self.type_line("ZOOM");
+                              self.type_line("E");
+                          }
+                      });
+                  });
+              }
+              fn browser(&mut self, ctx: &egui::Context) {
+                  if !self.browse.load(Ordering::Relaxed) { return; }
+                  let mut open = true;
+                  let mut chosen = None;
+                  egui::Window::new("Open drawing").open(&mut open).collapsible(false).show(ctx, |ui| {
+                      ui.label("Put DXF/DWG files in Files > On My iPhone > CADCraft");
+                      egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                          for entry in std::fs::read_dir(docs()).into_iter().flatten().flatten() {
+                              if entry.path().is_file() && ui.button(entry.file_name().to_string_lossy()).clicked() {
+                                  chosen = Some(entry.path());
+                              }
+                          }
+                      });
+                  });
+                  if let Some(path) = &chosen { self.cad.open_path(path); }
+                  if !open || chosen.is_some() { self.browse.store(false, Ordering::Relaxed); }
+              }
+          }
+
+          impl eframe::App for Shell {
+              fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
+                  self.cad.logic(ctx);
+                  self.cad.close_path(ctx);
+              }
+              fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+                  self.cad.raw_input_hook(ctx, raw);
+                  self.cad.before_input(ctx);
+              }
+              fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+                  let ctx = ui.ctx().clone();
+                  ctx.all_styles_mut(|s| {
+                      s.spacing.interact_size.y = 34.0;
+                      s.spacing.button_padding = egui::vec2(10.0, 7.0);
+                  });
+                  egui::Panel::left("ios_left").exact_size(6.0).show(ui, |_| {});
+                  egui::Panel::right("ios_right").exact_size(6.0).show(ui, |_| {});
+                  egui::Panel::bottom("ios_bar").exact_size(48.0).show(ui, |ui| self.bar(ui));
+                  self.cad.ui(ui);
+                  self.browser(&ctx);
+              }
+          }
+
+          fn main() -> eframe::Result {
+              let _ = std::fs::create_dir_all(docs());
+              eframe::run_native("CADCraft", eframe::NativeOptions::default(), Box::new(|cc| {
+                  framework::install_headless(&cc.egui_ctx);
+                  cc.egui_ctx.set_zoom_factor(1.1);
+                  let browse = Arc::new(AtomicBool::new(false));
+                  let flag = browse.clone();
+                  let services = Services {
+                      pick_open: Some(Box::new(move || { flag.store(true, Ordering::Relaxed); None })),
+                      pick_save: Some(Box::new(|name: &str| Some(docs().join(name).to_string_lossy().into_owned()))),
+                      ..Services::default()
+                  };
+                  let mut cad = CadApp::new(Session::new(), services);
+                  if let Some(rs) = &cc.wgpu_render_state { cad.set_wgpu(rs, None); }
+                  Ok(Box::new(Shell { cad, browse, line: String::new() }))
+              }))
+          }
+          RUST
+          cat > patch.py <<'PY'
+          from pathlib import Path
+          def sub(path, old, new):
+              p = Path(path); s = p.read_text()
+              if old not in s: raise SystemExit(f"PATCH FAILED {path}: {old!r}")
+              p.write_text(s.replace(old, new, 1))
+          toml = "src/crates/ui-egui/Cargo.toml"
+          dep = 'arboard = { workspace = true, features = ["image-data"] }\n'
+          sub(toml, dep, "")
+          with open(toml, "a") as f:
+              f.write("\n[target.'cfg(not(any(target_arch = \"wasm32\", target_os = \"ios\")))'.dependencies]\n" + dep)
+          rs = "src/crates/ui-egui/src/clipboard.rs"
+          both = 'any(target_arch = "wasm32", target_os = "ios")'
+          sub(rs, '#[cfg(not(target_arch = "wasm32"))]\nfn system_picture', f'#[cfg(not({both}))]\nfn system_picture')
+          sub(rs, '#[cfg(target_arch = "wasm32")]\nfn system_picture', f'#[cfg({both})]\nfn system_picture')
+          PY
+          python3 patch.py
+
+      - name: Build
+        working-directory: src
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+        run: cargo build --release --target aarch64-apple-ios -p cadcraft-ios
 
       - name: Package IPA
         run: |
-          mkdir -p Payload
-          cp -r build/Build/Products/Release-iphoneos/PDFCraft.app Payload/
-          zip -r PDFCraft-Unsigned.ipa Payload
+          APP=Payload/CADCraft.app
+          mkdir -p $APP
+          cp src/target/aarch64-apple-ios/release/cadcraft-ios $APP/CADCraft
+          cat > $APP/Info.plist <<'PLIST'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <plist version="1.0"><dict>
+          <key>CFBundleExecutable</key><string>CADCraft</string>
+          <key>CFBundleIdentifier</key><string>com.sifat.cadcraft</string>
+          <key>CFBundleName</key><string>CADCraft</string>
+          <key>CFBundlePackageType</key><string>APPL</string>
+          <key>CFBundleShortVersionString</key><string>1.0</string>
+          <key>CFBundleVersion</key><string>1</string>
+          <key>MinimumOSVersion</key><string>16.0</string>
+          <key>LSRequiresIPhoneOS</key><true/>
+          <key>UIDeviceFamily</key><array><integer>1</integer></array>
+          <key>UILaunchScreen</key><dict/>
+          <key>UIFileSharingEnabled</key><true/>
+          <key>LSSupportsOpeningDocumentsInPlace</key><true/>
+          <key>UISupportedInterfaceOrientations</key><array>
+          <string>UIInterfaceOrientationLandscapeLeft</string>
+          <string>UIInterfaceOrientationLandscapeRight</string></array>
+          </dict></plist>
+          PLIST
+          zip -qry CADCraft-unsigned.ipa Payload
 
-      - name: Upload IPA Artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: PDFCraft-iOS
-          path: PDFCraft-Unsigned.ipa
+          name: CADCraft-ipa
+          path: CADCraft-unsigned.ipa

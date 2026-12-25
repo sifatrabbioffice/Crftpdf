@@ -1,4 +1,4 @@
-name: Build Unsigned IPA
+name: Build PDFCraft Unsigned IPA
 
 on:
   push:
@@ -9,8 +9,186 @@ jobs:
   build:
     runs-on: macos-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
+      - name: Create project files
+        run: |
+          mkdir -p Sources
+
+          cat << 'EOF' > project.yml
+          name: PDFCraft
+          options:
+            bundleIdPrefix: com.opensource
+          targets:
+            PDFCraft:
+              type: application
+              platform: iOS
+              deploymentTarget: "16.0"
+              sources: [Sources]
+              settings:
+                base:
+                  PRODUCT_BUNDLE_IDENTIFIER: com.opensource.pdfcraft
+                  INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+                  INFOPLIST_KEY_UILaunchScreen_Generation: YES
+                  INFOPLIST_KEY_LSSupportsOpeningDocumentsInPlace: YES
+                  INFOPLIST_KEY_UISupportsDocumentBrowser: YES
+                  CODE_SIGNING_ALLOWED: "NO"
+                  CODE_SIGN_IDENTITY: ""
+          EOF
+
+          cat << 'EOF' > Sources/PDFCraftApp.swift
+          import SwiftUI
+
+          @main
+          struct PDFCraftApp: App {
+              var body: some Scene {
+                  WindowGroup {
+                      ContentView()
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > Sources/PDFKitView.swift
+          import SwiftUI
+          import PDFKit
+
+          struct PDFKitView: UIViewRepresentable {
+              let document: PDFDocument?
+
+              func makeUIView(context: Context) -> PDFView {
+                  let pdfView = PDFView()
+                  pdfView.autoScales = true
+                  pdfView.displayMode = .singlePageContinuous
+                  pdfView.displayDirection = .vertical
+                  return pdfView
+              }
+
+              func updateUIView(_ uiView: PDFView, context: Context) {
+                  if uiView.document != document {
+                      uiView.document = document
+                  }
+              }
+          }
+          EOF
+
+          cat << 'EOF' > Sources/PDFViewModel.swift
+          import SwiftUI
+          import PDFKit
+
+          @MainActor
+          class PDFViewModel: ObservableObject {
+              @Published var document: PDFDocument?
+              @Published var status: String = "Load a PDF to start"
+
+              func loadPDF(from url: URL) {
+                  guard url.startAccessingSecurityScopedResource() else { return }
+                  defer { url.stopAccessingSecurityScopedResource() }
+
+                  if let doc = PDFDocument(url: url) {
+                      self.document = doc
+                      self.status = "Loaded \(doc.pageCount) pages"
+                  } else {
+                      self.status = "Failed to load PDF"
+                  }
+              }
+
+              func mergePDFs(urls: [URL]) {
+                  let merged = PDFDocument()
+                  var index = 0
+
+                  for url in urls {
+                      guard url.startAccessingSecurityScopedResource() else { continue }
+                      defer { url.stopAccessingSecurityScopedResource() }
+                      if let doc = PDFDocument(url: url) {
+                          for i in 0..<doc.pageCount {
+                              if let page = doc.page(at: i) {
+                                  merged.insert(page, at: index)
+                                  index += 1
+                              }
+                          }
+                      }
+                  }
+                  self.document = merged
+                  self.status = "Merged \(index) pages"
+              }
+
+              func rotateCurrentPage(index: Int, by degrees: Int = 90) {
+                  guard let doc = document, let page = doc.page(at: index) else { return }
+                  page.rotation = (page.rotation + degrees) % 360
+                  self.objectWillChange.send()
+                  self.status = "Rotated page \(index + 1)"
+              }
+
+              func exportPDF() -> URL? {
+                  guard let doc = document else { return nil }
+                  let tempURL = FileManager.default.temporaryDirectory.appendingPathComponent("PDFCraft_Output.pdf")
+                  return doc.write(to: tempURL) ? tempURL : nil
+              }
+          }
+          EOF
+
+          cat << 'EOF' > Sources/ContentView.swift
+          import SwiftUI
+          import UniformTypeIdentifiers
+
+          struct ContentView: View {
+              @StateObject private var vm = PDFViewModel()
+              @State private var showImporter = false
+              @State private var isMerging = false
+              @State private var shareURL: URL?
+
+              var body: some View {
+                  NavigationStack {
+                      VStack(spacing: 0) {
+                          if vm.document != nil {
+                              PDFKitView(document: vm.document)
+                          } else {
+                              Text(vm.status)
+                                  .foregroundStyle(.secondary)
+                                  .frame(maxWidth: .infinity, maxHeight: .infinity)
+                          }
+
+                          HStack(spacing: 20) {
+                              Button("Open") {
+                                  isMerging = false
+                                  showImporter = true
+                              }
+                              Button("Merge") {
+                                  isMerging = true
+                                  showImporter = true
+                              }
+                              Button("Rotate P1") {
+                                  vm.rotateCurrentPage(index: 0)
+                              }
+                              .disabled(vm.document == nil)
+
+                              if let url = shareURL ?? vm.exportPDF(), vm.document != nil {
+                                  ShareLink(item: url) {
+                                      Image(systemName: "square.and.arrow.up")
+                                  }
+                              }
+                          }
+                          .padding()
+                          .background(.ultraThinMaterial)
+                      }
+                      .navigationTitle("PDFCraft")
+                      .navigationBarTitleDisplayMode(.inline)
+                      .fileImporter(
+                          isPresented: $showImporter,
+                          allowedContentTypes: [.pdf],
+                          allowsMultipleSelection: isMerging
+                      ) { result in
+                          guard let urls = try? result.get(), !urls.isEmpty else { return }
+                          if isMerging {
+                              vm.mergePDFs(urls: urls)
+                          } else {
+                              vm.loadPDF(from: urls[0])
+                          }
+                          shareURL = vm.exportPDF()
+                      }
+                  }
+              }
+          }
+          EOF
 
       - name: Install XcodeGen
         run: brew install xcodegen
